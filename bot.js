@@ -1,0 +1,310 @@
+import fs from 'fs';
+import path from 'path';
+import puppeteer from 'puppeteer-extra';
+import StealthPlugin from 'puppeteer-extra-plugin-stealth';
+import dotenv from 'dotenv';
+import { config } from './config.js';
+
+dotenv.config();
+puppeteer.use(StealthPlugin());
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Carrega os comentários do arquivo comments.txt
+function loadComments() {
+  try {
+    if (fs.existsSync(config.commentsFile)) {
+      const content = fs.readFileSync(config.commentsFile, 'utf-8');
+      const lines = content
+        .split('\n')
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0);
+      if (lines.length > 0) {
+        return lines;
+      }
+    }
+  } catch (err) {
+    console.error('Erro ao ler comments.txt:', err.message);
+  }
+  return [
+    'Top demais! 🔥',
+    'Sensacional! 🚀',
+    'Muito bom! 👏',
+    'Excelente conteúdo! 💯',
+    'Amei esse post! ❤️',
+    'Incrível! ✨',
+  ];
+}
+
+// Fecha pop-ups comuns do Instagram (notificações, cookies, etc.)
+async function dismissPopups(page) {
+  try {
+    const dismissSelectors = [
+      'button:is(:has-text("Agora não"), :has-text("Not Now"), :has-text("Recusar"), :has-text("Cancelar"), :has-text("Salvar informações"), :has-text("Save Info"), :has-text("Permitir todos os cookies"), :has-text("Aceitar"), :has-text("Allow all cookies"))',
+      'div[role="dialog"] button:is(:has-text("Agora não"), :has-text("Not Now"), :has-text("Cancelar"))',
+    ];
+
+    for (const sel of dismissSelectors) {
+      const buttons = await page.$$(sel).catch(() => []);
+      for (const btn of buttons) {
+        try {
+          await btn.click();
+          await sleep(400);
+        } catch {}
+      }
+    }
+  } catch {}
+}
+
+// Verifica se o usuário está logado
+async function isLoggedIn(page) {
+  try {
+    const url = page.url();
+    if (url.includes('/accounts/login')) return false;
+
+    const loginInput = await page.$('input[name="username"], input[name="email"], input[type="password"]');
+    if (loginInput) return false;
+
+    const navItem = await page.$(
+      'svg[aria-label="Página inicial"], svg[aria-label="Home"], svg[aria-label="Mensagens"], svg[aria-label="Direct"], svg[aria-label="Pesquisa"], svg[aria-label="Search"], [aria-label="Perfil"], [aria-label="Profile"], a[href*="/direct/inbox/"], a[href*="/explore/"]'
+    );
+    if (navItem) return true;
+
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Procura e preenche o campo de comentário
+async function postComment(page, commentText) {
+  await dismissPopups(page);
+
+  const commentSelectors = [
+    'textarea[aria-label*="coment" i]',
+    'textarea[aria-label*="comment" i]',
+    'textarea[placeholder*="coment" i]',
+    'textarea[placeholder*="comment" i]',
+    'form textarea',
+    'textarea',
+    'div[contenteditable="true"][role="textbox"]',
+    'div[contenteditable="true"]',
+    '[role="textbox"]',
+  ];
+
+  let commentBox = null;
+  for (let attempt = 0; attempt < 6; attempt++) {
+    for (const selector of commentSelectors) {
+      try {
+        const el = await page.$(selector);
+        if (el && (await el.isIntersectingViewport())) {
+          commentBox = el;
+          break;
+        }
+      } catch {}
+    }
+    if (commentBox) break;
+
+    try {
+      const clickArea = await page.$('section form, section textarea, [aria-label*="Coment" i], svg[aria-label="Comentar"], svg[aria-label="Comment"]');
+      if (clickArea) {
+        await clickArea.click().catch(() => {});
+        await sleep(400);
+      }
+    } catch {}
+
+    await sleep(500);
+  }
+
+  if (!commentBox) {
+    throw new Error('Campo de comentário não encontrado na página.');
+  }
+
+  // Foca e limpa
+  await commentBox.click();
+  await sleep(150);
+
+  await page.evaluate((el) => {
+    if (el.value !== undefined) el.value = '';
+    else if (el.innerText !== undefined) el.innerText = '';
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  }, commentBox);
+  await sleep(100);
+
+  // Digita o comentário
+  await commentBox.type(commentText, { delay: 30 });
+  await sleep(300);
+
+  // Procura botão de publicar
+  let submitted = false;
+  const submitButtonSelectors = [
+    'form button[type="submit"]',
+    'button[type="submit"]',
+    'form div[role="button"]:is(:has-text("Publicar"), :has-text("Post"))',
+    'form button:is(:has-text("Publicar"), :has-text("Post"))',
+    'div[role="button"]:is(:has-text("Publicar"), :has-text("Post"))',
+    'button:is(:has-text("Publicar"), :has-text("Post"))',
+  ];
+
+  for (const selector of submitButtonSelectors) {
+    try {
+      const btn = await page.$(selector);
+      if (btn) {
+        const isDisabled = await page.evaluate(
+          (el) => el.disabled || el.getAttribute('aria-disabled') === 'true',
+          btn
+        );
+        if (!isDisabled) {
+          await btn.click();
+          submitted = true;
+          break;
+        }
+      }
+    } catch {}
+  }
+
+  // Se não achou botão ativo, tenta submeter via teclado (Enter)
+  if (!submitted) {
+    await page.keyboard.press('Enter');
+  }
+
+  await sleep(1200);
+
+  // Checa se apareceu aviso de bloqueio temporário (Action Block)
+  const actionBlocked = await page.evaluate(() => {
+    const text = document.body.innerText || '';
+    return (
+      text.includes('Tente novamente mais tarde') ||
+      text.includes('Try Again Later') ||
+      text.includes('Bloqueamos determinadas atividades') ||
+      text.includes('Action Blocked') ||
+      text.includes('Não foi possível publicar')
+    );
+  });
+
+  if (actionBlocked) {
+    throw new Error('⚠️ ALERTA: O Instagram ativou um bloqueio temporário (Action Block) por excesso de ações.');
+  }
+}
+
+async function run() {
+  console.log('====================================================');
+  console.log('🤖 Instagram Auto Commenter Bot (CLI)');
+  console.log('====================================================');
+  console.log(`📌 Post alvo: ${config.postUrl}`);
+  console.log(`⏱️ Intervalo: ${config.intervalMs / 1000} segundos`);
+  console.log(`📂 Sessão salva em: ${config.userDataDir}`);
+  console.log('====================================================\n');
+
+  const comments = loadComments();
+  console.log(`📝 Total de comentários carregados: ${comments.length}`);
+
+  // Limpa possíveis locks residuais do Chrome
+  const lockFiles = ['SingletonLock', 'SingletonSocket', 'SingletonCookie'];
+  for (const lock of lockFiles) {
+    const lockPath = path.join(config.userDataDir, lock);
+    if (fs.existsSync(lockPath)) {
+      try { fs.unlinkSync(lockPath); } catch {}
+    }
+  }
+
+  // Inicia o navegador
+  const browser = await puppeteer.launch({
+    headless: config.headless,
+    userDataDir: config.userDataDir,
+    defaultViewport: null,
+    args: [
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--disable-notifications',
+      '--window-size=1280,850',
+    ],
+  });
+
+  const page = (await browser.pages())[0] || (await browser.newPage());
+
+  const cleanup = async () => {
+    console.log('\n🛑 Encerrando o bot com segurança...');
+    try {
+      await browser.close();
+    } catch {}
+    process.exit(0);
+  };
+  process.on('SIGINT', cleanup);
+  process.on('SIGTERM', cleanup);
+
+  try {
+    console.log('🌐 Acessando o Instagram...');
+    await page.goto('https://www.instagram.com/', { waitUntil: 'networkidle2', timeout: 60000 });
+    await sleep(2000);
+    await dismissPopups(page);
+
+    // Verifica login
+    let loggedIn = await isLoggedIn(page);
+    if (!loggedIn) {
+      console.log('\n⚠️ VOCÊ NÃO ESTÁ LOGADO NO INSTAGRAM!');
+      console.log('👉 Por favor, faça login diretamente na janela do navegador que se abriu.');
+      console.log('⏳ O bot está aguardando você concluir o login...\n');
+
+      while (!loggedIn) {
+        await sleep(3000);
+        loggedIn = await isLoggedIn(page);
+        if (loggedIn) {
+          console.log('✅ Login detectado com sucesso!\n');
+          await sleep(2000);
+          break;
+        }
+      }
+    } else {
+      console.log('✅ Sessão ativa encontrada! Usuário já está logado.\n');
+    }
+
+    // Navega até o post alvo
+    console.log(`🔗 Navegando até o post: ${config.postUrl}`);
+    await page.goto(config.postUrl, { waitUntil: 'networkidle2', timeout: 60000 });
+    await sleep(3000);
+    await dismissPopups(page);
+
+    let commentIndex = 0;
+    let count = 1;
+
+    console.log(`🚀 Iniciando envio de comentários a cada ${config.intervalMs / 1000} segundos...\n`);
+
+    while (true) {
+      let commentText = '';
+      if (config.commentMode === 'random') {
+        const randomIndex = Math.floor(Math.random() * comments.length);
+        commentText = comments[randomIndex];
+      } else {
+        commentText = comments[commentIndex % comments.length];
+        commentIndex++;
+      }
+
+      const timestamp = new Date().toLocaleTimeString('pt-BR');
+
+      try {
+        console.log(`[${timestamp}] [Envio #${count}] Comentando: "${commentText}"`);
+        await postComment(page, commentText);
+        console.log(`[${timestamp}] [Envio #${count}] ✅ Comentário postado com sucesso!`);
+        count++;
+      } catch (err) {
+        console.error(`[${timestamp}] ❌ Erro ao enviar comentário: ${err.message}`);
+        if (err.message.includes('Action Block')) {
+          console.log('\n⏸️ Pausando bot para evitar bloqueio maior da conta. Pressione Ctrl+C para encerrar.');
+          break;
+        }
+        console.log('🔄 Tentando recarregar a página do post...');
+        await page.goto(config.postUrl, { waitUntil: 'networkidle2', timeout: 60000 }).catch(() => {});
+        await sleep(2000);
+      }
+
+      const waitTime = config.intervalMs + Math.floor(Math.random() * (config.randomDelayExtraMs || 0));
+      console.log(`⏳ Aguardando ${(waitTime / 1000).toFixed(1)} segundos para o próximo...\n`);
+      await sleep(waitTime);
+    }
+  } catch (error) {
+    console.error('💥 Erro fatal no bot:', error);
+  }
+}
+
+run();
