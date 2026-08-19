@@ -10,7 +10,64 @@ puppeteer.use(StealthPlugin());
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// Carrega os comentários do arquivo comments.txt
+const cookieFilePath = path.join(config.userDataDir, 'cookies.json');
+
+// Garante que a pasta user_data exista no Windows/Mac
+if (!fs.existsSync(config.userDataDir)) {
+  fs.mkdirSync(config.userDataDir, { recursive: true });
+}
+
+// Localiza o Chrome real instalado no sistema (evita bloqueios de bot do Instagram)
+function getChromeExecutablePath() {
+  const platform = process.platform;
+  if (platform === 'win32') {
+    const paths = [
+      'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+      'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+      path.join(process.env.LOCALAPPDATA || '', 'Google\\Chrome\\Application\\chrome.exe'),
+      'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+      'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+    ];
+    for (const p of paths) {
+      if (fs.existsSync(p)) return p;
+    }
+  } else if (platform === 'darwin') {
+    const paths = [
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+    ];
+    for (const p of paths) {
+      if (fs.existsSync(p)) return p;
+    }
+  }
+  return undefined;
+}
+
+// Salva os cookies da sessão no disco
+async function saveCookies(page) {
+  try {
+    const cookies = await page.cookies();
+    if (Array.isArray(cookies) && cookies.length > 0) {
+      fs.writeFileSync(cookieFilePath, JSON.stringify(cookies, null, 2), 'utf-8');
+    }
+  } catch {}
+}
+
+// Restaura os cookies salvos
+async function restoreCookies(page) {
+  try {
+    if (fs.existsSync(cookieFilePath)) {
+      const data = fs.readFileSync(cookieFilePath, 'utf-8');
+      const cookies = JSON.parse(data);
+      if (Array.isArray(cookies) && cookies.length > 0) {
+        await page.setCookie(...cookies);
+      }
+    }
+  } catch {}
+}
+
+// Carrega os comentários do comments.txt
 function loadComments() {
   try {
     if (fs.existsSync(config.commentsFile)) {
@@ -36,7 +93,7 @@ function loadComments() {
   ];
 }
 
-// Fecha pop-ups comuns do Instagram (notificações, cookies, etc.)
+// Fecha pop-ups comuns do Instagram
 async function dismissPopups(page) {
   try {
     const dismissSelectors = [
@@ -49,28 +106,66 @@ async function dismissPopups(page) {
       for (const btn of buttons) {
         try {
           await btn.click();
-          await sleep(400);
+          await sleep(350);
         } catch {}
       }
     }
   } catch {}
 }
 
-// Verifica se o usuário está logado
+// Verifica se o usuário está REALMENTE logado no feed (não em captcha/desafio)
 async function isLoggedIn(page) {
   try {
     const url = page.url();
-    if (url.includes('/accounts/login')) return false;
 
+    // Se estiver em tela de checkpoint / captcha / 2FA / login, NÃO está logado
+    if (
+      url.includes('/challenge') ||
+      url.includes('/checkpoint') ||
+      url.includes('/two_factor') ||
+      url.includes('/accounts/login') ||
+      url.includes('/accounts/emailsignup')
+    ) {
+      return false;
+    }
+
+    // Checa texto de desafio na página
+    const hasChallengeText = await page.evaluate(() => {
+      const text = document.body.innerText || '';
+      return (
+        text.includes('Não sou um robô') ||
+        text.includes("I'm not a robot") ||
+        text.includes('Ajude-nos a confirmar') ||
+        text.includes('Help us confirm') ||
+        text.includes('Insira o código') ||
+        text.includes('Enter the code') ||
+        text.includes('Suspicious')
+      );
+    });
+    if (hasChallengeText) return false;
+
+    // Se tiver campo de usuário/senha visível, não está logado
     const loginInput = await page.$('input[name="username"], input[name="email"], input[type="password"]');
     if (loginInput) return false;
 
-    const navItem = await page.$(
-      'svg[aria-label="Página inicial"], svg[aria-label="Home"], svg[aria-label="Mensagens"], svg[aria-label="Direct"], svg[aria-label="Pesquisa"], svg[aria-label="Search"], [aria-label="Perfil"], [aria-label="Profile"], a[href*="/direct/inbox/"], a[href*="/explore/"]'
+    // Checa cookie de sessão 'sessionid'
+    const cookies = await page.cookies();
+    const hasSessionCookie = cookies.some(
+      (c) => (c.name === 'sessionid' || c.name === 'ds_user_id') && c.value && c.value.length > 4
     );
+
+    // Procura elementos do menu de usuário conectado
+    const navItem = await page.$(
+      'svg[aria-label="Página inicial"], svg[aria-label="Home"], svg[aria-label="Mensagens"], svg[aria-label="Direct"], svg[aria-label="Pesquisa"], svg[aria-label="Search"], [aria-label="Perfil"], [aria-label="Profile"], a[href*="/direct/inbox/"], a[href*="/explore/"], img[alt*="foto do perfil" i], img[alt*="profile picture" i]'
+    );
+
+    if (hasSessionCookie && (navItem || !url.includes('/accounts/'))) {
+      return true;
+    }
+
     if (navItem) return true;
 
-    return true;
+    return false;
   } catch {
     return false;
   }
@@ -106,7 +201,9 @@ async function postComment(page, commentText) {
     if (commentBox) break;
 
     try {
-      const clickArea = await page.$('section form, section textarea, [aria-label*="Coment" i], svg[aria-label="Comentar"], svg[aria-label="Comment"]');
+      const clickArea = await page.$(
+        'section form, section textarea, [aria-label*="Coment" i], svg[aria-label="Comentar"], svg[aria-label="Comment"]'
+      );
       if (clickArea) {
         await clickArea.click().catch(() => {});
         await sleep(400);
@@ -189,7 +286,7 @@ async function postComment(page, commentText) {
 
 async function run() {
   console.log('====================================================');
-  console.log('🤖 Instagram Auto Commenter Bot (CLI)');
+  console.log('🤖 Instagram Auto Commenter Bot');
   console.log('====================================================');
   console.log(`📌 Post alvo: ${config.postUrl}`);
   console.log(`⏱️ Intervalo: ${config.intervalMs / 1000} segundos`);
@@ -199,8 +296,8 @@ async function run() {
   const comments = loadComments();
   console.log(`📝 Total de comentários carregados: ${comments.length}`);
 
-  // Limpa possíveis locks residuais do Chrome
-  const lockFiles = ['SingletonLock', 'SingletonSocket', 'SingletonCookie'];
+  // Limpa possíveis locks residuais do Chrome (comum no Windows)
+  const lockFiles = ['SingletonLock', 'SingletonSocket', 'SingletonCookie', 'lockfile'];
   for (const lock of lockFiles) {
     const lockPath = path.join(config.userDataDir, lock);
     if (fs.existsSync(lockPath)) {
@@ -208,24 +305,44 @@ async function run() {
     }
   }
 
-  // Inicia o navegador
-  const browser = await puppeteer.launch({
+  // Detecta se existe Google Chrome instalado na máquina para máxima discrição
+  const chromeExecutable = getChromeExecutablePath();
+  if (chromeExecutable) {
+    console.log(`🌐 Navegador real detectado: ${chromeExecutable}`);
+  }
+
+  const launchOptions = {
     headless: config.headless,
     userDataDir: config.userDataDir,
     defaultViewport: null,
+    ignoreDefaultArgs: ['--enable-automation'],
     args: [
       '--no-sandbox',
       '--disable-setuid-sandbox',
       '--disable-notifications',
+      '--disable-infobars',
+      '--disable-blink-features=AutomationControlled',
       '--window-size=1280,850',
     ],
-  });
+  };
 
+  if (chromeExecutable) {
+    launchOptions.executablePath = chromeExecutable;
+  }
+
+  // Inicia o navegador
+  const browser = await puppeteer.launch(launchOptions);
   const page = (await browser.pages())[0] || (await browser.newPage());
 
+  // Remove flags de automação para evitar "Não sou um robô"
+  await page.evaluateOnNewDocument(() => {
+    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+  });
+
   const cleanup = async () => {
-    console.log('\n🛑 Encerrando o bot com segurança...');
+    console.log('\n🛑 Encerrando o bot com segurança e salvando sessão...');
     try {
+      await saveCookies(page);
       await browser.close();
     } catch {}
     process.exit(0);
@@ -234,29 +351,49 @@ async function run() {
   process.on('SIGTERM', cleanup);
 
   try {
+    // Restaura cookies caso existam
+    await restoreCookies(page);
+
     console.log('🌐 Acessando o Instagram...');
     await page.goto('https://www.instagram.com/', { waitUntil: 'networkidle2', timeout: 60000 });
-    await sleep(2000);
+    await sleep(2500);
     await dismissPopups(page);
 
-    // Verifica login
+    // Verifica se está logado
     let loggedIn = await isLoggedIn(page);
     if (!loggedIn) {
       console.log('\n⚠️ VOCÊ NÃO ESTÁ LOGADO NO INSTAGRAM!');
-      console.log('👉 Por favor, faça login diretamente na janela do navegador que se abriu.');
-      console.log('⏳ O bot está aguardando você concluir o login...\n');
+      console.log('👉 Por favor, faça login diretamente na janela do navegador.');
+      console.log('⏳ O robô está aguardando você concluir o login ou desafio...\n');
+
+      let notifiedChallenge = false;
 
       while (!loggedIn) {
-        await sleep(3000);
+        await sleep(2500);
+        await dismissPopups(page);
+
+        const currentUrl = page.url();
+        const hasChallenge = currentUrl.includes('/challenge') || currentUrl.includes('/checkpoint');
+
+        if (hasChallenge && !notifiedChallenge) {
+          console.log('🛡️ Verificação de segurança detectada ("Não sou um robô" / Checkpoint).');
+          console.log('👉 Resolva a verificação na janela do navegador para continuar...');
+          notifiedChallenge = true;
+        }
+
         loggedIn = await isLoggedIn(page);
         if (loggedIn) {
-          console.log('✅ Login detectado com sucesso!\n');
+          console.log('\n✅ Login e autenticação detectados com sucesso!');
+          console.log('💾 Sessão salva com sucesso no disco!');
           await sleep(2000);
+          await dismissPopups(page);
+          await saveCookies(page);
           break;
         }
       }
     } else {
       console.log('✅ Sessão ativa encontrada! Usuário já está logado.\n');
+      await saveCookies(page);
     }
 
     // Navega até o post alvo
@@ -287,6 +424,10 @@ async function run() {
         await postComment(page, commentText);
         console.log(`[${timestamp}] [Envio #${count}] ✅ Comentário postado com sucesso!`);
         count++;
+
+        if (count % 5 === 0) {
+          await saveCookies(page);
+        }
       } catch (err) {
         console.error(`[${timestamp}] ❌ Erro ao enviar comentário: ${err.message}`);
         if (err.message.includes('Action Block')) {
