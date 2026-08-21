@@ -311,19 +311,24 @@ async function run() {
     console.log(`🌐 Navegador real detectado: ${chromeExecutable}`);
   }
 
+  const chromeArgs = [
+    '--disable-notifications',
+    '--disable-infobars',
+    '--disable-blink-features=AutomationControlled',
+    '--window-size=1280,850',
+  ];
+
+  // Flags do Linux que causam aviso de "linha de comando não suportada" no Windows
+  if (process.platform === 'linux') {
+    chromeArgs.push('--no-sandbox', '--disable-setuid-sandbox');
+  }
+
   const launchOptions = {
     headless: config.headless,
     userDataDir: config.userDataDir,
     defaultViewport: null,
     ignoreDefaultArgs: ['--enable-automation'],
-    args: [
-      '--no-sandbox',
-      '--disable-setuid-sandbox',
-      '--disable-notifications',
-      '--disable-infobars',
-      '--disable-blink-features=AutomationControlled',
-      '--window-size=1280,850',
-    ],
+    args: chromeArgs,
   };
 
   if (chromeExecutable) {
@@ -334,9 +339,15 @@ async function run() {
   const browser = await puppeteer.launch(launchOptions);
   const page = (await browser.pages())[0] || (await browser.newPage());
 
-  // Remove flags de automação para evitar "Não sou um robô"
+  // Define User-Agent padrão do Windows para evitar detecção de robô no Instagram
+  await page.setUserAgent(
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+  );
+
+  // Remove flags e propriedades de automação para evitar "Não sou um robô"
   await page.evaluateOnNewDocument(() => {
     Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+    Object.defineProperty(navigator, 'languages', { get: () => ['pt-BR', 'pt', 'en-US', 'en'] });
   });
 
   const cleanup = async () => {
@@ -357,20 +368,19 @@ async function run() {
     console.log('🌐 Acessando o Instagram...');
     await page.goto('https://www.instagram.com/', { waitUntil: 'networkidle2', timeout: 60000 });
     await sleep(2500);
-    await dismissPopups(page);
 
     // Verifica se está logado
     let loggedIn = await isLoggedIn(page);
     if (!loggedIn) {
       console.log('\n⚠️ VOCÊ NÃO ESTÁ LOGADO NO INSTAGRAM!');
-      console.log('👉 Por favor, faça login diretamente na janela do navegador.');
-      console.log('⏳ O robô está aguardando você concluir o login ou desafio...\n');
+      console.log('👉 Por favor, faça login ou resolva o CAPTCHA diretamente na janela do navegador.');
+      console.log('⏳ O robô está aguardando você concluir a autenticação...\n');
 
       let notifiedChallenge = false;
 
       while (!loggedIn) {
-        await sleep(2500);
-        await dismissPopups(page);
+        await sleep(3000);
+        // NOTA: Não executamos dismissPopups aqui para não atrapalhar a digitação ou o clique no CAPTCHA
 
         const currentUrl = page.url();
         const hasChallenge = currentUrl.includes('/challenge') || currentUrl.includes('/checkpoint');
